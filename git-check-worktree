@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# git-check-worktree — check whether a git repo or linked worktree is safe to remove.
+#
+# Usage: git-check-worktree <path>
+#
+# Exit 0: safe to remove (all checks passed).
+# Exit 1: unsafe (one or more checks failed), or usage/detection error.
+#
+# Checks performed (on root repo and all submodules):
+#   1. No uncommitted changes in tracked files
+#   2. No untracked, non-ignored files
+#   3. No stash entries
+#   4. No unpushed commits (per-branch upstream check, or reachability from
+#      remotes when HEAD is detached)
+#   5. No local tags absent from all configured remotes
+#
+# Limitations:
+#   - Submodules must be initialised (checked out) to be inspected. Uninitialised
+#     submodules are skipped with a warning.
+#   - Tag check queries remotes via git ls-remote; requires network for non-local remotes.
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+_fail=0
+
+_report_fail() {
+  echo "  UNSAFE: $*" >&2
+  _fail=1
+}
+
+# check_clean_index <repo_path> <label>
+check_clean_index() {
+  local path="$1" label="$2"
+  local dirty
+  dirty=$(git -C "$path" status --porcelain 2>/dev/null) || return 0
+  if [[ -n "$dirty" ]]; then
+    _report_fail "$label: uncommitted changes in tracked files"
+  fi
+}
+
+# check_no_untracked <repo_path> <label>
+check_no_untracked() {
+  local path="$1" label="$2"
+  local untracked
+  untracked=$(git -C "$path" ls-files --others --exclude-standard 2>/dev/null) || return 0
+  if [[ -n "$untracked" ]]; then
+    _report_fail "$label: untracked (non-ignored) files present"
+  fi
+}
+
+# check_no_stashes <repo_path> <label>
+check_no_stashes() {
+  local path="$1" label="$2"
+  local stashes
+  stashes=$(git -C "$path" stash list 2>/dev/null) || return 0
+  if [[ -n "$stashes" ]]; then
+    _report_fail "$label: stash entries present"
+  fi
+}
+
+# check_all_pushed <repo_path> <label>
+# Handles both attached and detached HEAD.
+check_all_pushed() {
+  local path="$1" label="$2"
+
+  # Detect detached HEAD
+  if ! git -C "$path" symbolic-ref --quiet HEAD >/dev/null 2>&1; then
+    # Detached HEAD: check if HEAD commit is reachable from any remote ref
+    local unpushed
+    unpushed=$(git -C "$path" log HEAD --not --remotes --oneline 2>/dev/null) || true
+    if [[ -n "$unpushed" ]]; then
+      _report_fail "$label: detached HEAD has commits not reachable from any remote"
+    fi
+    return
+  fi
+
+  # Attached HEAD: check each local branch
+  local branch upstream unpushed
+  while IFS= read -r branch; do
+    [[ -z "$branch" ]] && continue
+    # Check if upstream is configured
+    if ! upstream=$(git -C "$path" rev-parse --abbrev-ref "${branch}@{upstream}" 2>/dev/null); then
+      # No upstream: safe only if all commits on this branch are reachable from some remote ref
+      local unreachable
+      unreachable=$(git -C "$path" log "$branch" --not --remotes --oneline 2>/dev/null) || true
+      if [[ -n "$unreachable" ]]; then
+        _report_fail "$label: branch '$branch' has no upstream and has commits not reachable from any remote"
+      fi
+      continue
+    fi
+    unpushed=$(git -C "$path" log "${upstream}..${branch}" --oneline 2>/dev/null) || true
+    if [[ -n "$unpushed" ]]; then
+      _report_fail "$label: branch '$branch' has unpushed commits"
+    fi
+  done < <(git -C "$path" for-each-ref --format='%(refname:short)' refs/heads/)
+
+}
+
+# check_no_unpushed_tags <repo_path> <label>
+# Fails if any local tag is absent from all configured remotes.
+# Queries each remote via git ls-remote (network call for non-local remotes).
+check_no_unpushed_tags() {
+  local path="$1" label="$2"
+
+  local local_tags
+  local_tags=$(git -C "$path" tag -l 2>/dev/null) || return 0
+  [[ -z "$local_tags" ]] && return 0
+
+  local remotes
+  remotes=$(git -C "$path" remote 2>/dev/null) || return 0
+
+  # No remotes configured — all local tags are stranded
+  if [[ -z "$remotes" ]]; then
+    _report_fail "$label: local tag(s) present but no remotes configured: $(echo "$local_tags" | tr '\n' ' ')"
+    return
+  fi
+
+  # Collect every tag name known to any remote (strip annotated-tag ^{} entries)
+  local remote_tags=""
+  local remote
+  while IFS= read -r remote; do
+    [[ -z "$remote" ]] && continue
+    remote_tags+=$(git -C "$path" ls-remote --tags "$remote" 2>/dev/null \
+      | awk -F'\t' '{print $2}' | sed 's|refs/tags/||;/\^{}$/d') || true
+    remote_tags+=$'\n'
+  done <<< "$remotes"
+
+  # Flag any local tag not found on any remote
+  local tag unpushed=()
+  while IFS= read -r tag; do
+    [[ -z "$tag" ]] && continue
+    if ! echo "$remote_tags" | grep -qxF "$tag"; then
+      unpushed+=("$tag")
+    fi
+  done <<< "$local_tags"
+
+  if [[ ${#unpushed[@]} -gt 0 ]]; then
+    _report_fail "$label: unpushed local tag(s): ${unpushed[*]}"
+  fi
+}
+
+# run_all_checks <repo_path> <label>
+run_all_checks() {
+  local path="$1" label="$2"
+  check_clean_index    "$path" "$label"
+  check_no_untracked   "$path" "$label"
+  check_no_stashes     "$path" "$label"
+  check_all_pushed     "$path" "$label"
+  check_no_unpushed_tags "$path" "$label"
+}
+
+# ---------------------------------------------------------------------------
+# Repo type detection
+# ---------------------------------------------------------------------------
+
+# detect_type <path>
+# Prints one of: linked_worktree, full_clone, bare_clone, not_a_repo
+detect_type() {
+  local path="$1"
+  if [[ ! -e "$path" ]]; then
+    echo "not_a_repo"; return
+  fi
+  local dot_git="$path/.git"
+  if [[ -f "$dot_git" ]]; then
+    echo "linked_worktree"; return
+  fi
+  if [[ -d "$dot_git" ]]; then
+    echo "full_clone"; return
+  fi
+  # Bare repo: HEAD + objects directory at the root
+  if [[ -f "$path/HEAD" && -d "$path/objects" ]]; then
+    echo "bare_clone"; return
+  fi
+  echo "not_a_repo"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+usage() {
+  echo "Usage: git-check-worktree <path>" >&2
+  echo "  Checks whether the git repo or linked worktree at <path> is safe to remove." >&2
+  echo "  Exit 0 = safe. Exit 1 = unsafe or error." >&2
+}
+
+if [[ $# -ne 1 || "$1" == "-h" || "$1" == "--help" ]]; then
+  usage
+  exit 1
+fi
+
+TARGET=$(realpath "$1" 2>/dev/null) || { echo "Error: cannot resolve path: $1" >&2; exit 1; }
+
+TYPE=$(detect_type "$TARGET")
+
+case "$TYPE" in
+  not_a_repo)
+    echo "Error: not a git repository: $TARGET" >&2
+    exit 1
+    ;;
+  bare_clone)
+    # Refuse if bare repo has linked worktrees (other than itself)
+    worktree_count=$(git -C "$TARGET" worktree list --porcelain 2>/dev/null \
+      | grep -c '^worktree ' || true)
+    if [[ "$worktree_count" -gt 1 ]]; then
+      echo "Error: bare repo has $((worktree_count - 1)) linked worktree(s) — remove them first" >&2
+      exit 1
+    fi
+    # A bare repo has no working tree; only check for stashes (unlikely but possible)
+    check_no_stashes "$TARGET" "(bare repo)"
+    ;;
+  full_clone|linked_worktree)
+    # Determine the working-tree root to run checks against
+    WORK_ROOT=$(git -C "$TARGET" rev-parse --show-toplevel 2>/dev/null) || {
+      echo "Error: cannot determine working tree root for: $TARGET" >&2; exit 1
+    }
+    run_all_checks "$WORK_ROOT" "(root)"
+
+    # Recurse into initialised submodules
+    while IFS= read -r subrel; do
+      [[ -z "$subrel" ]] && continue
+      subpath="$WORK_ROOT/$subrel"
+      if [[ ! -d "$subpath/.git" && ! -f "$subpath/.git" ]]; then
+        echo "  WARNING: submodule '$subrel' is not initialised — skipping" >&2
+        continue
+      fi
+      run_all_checks "$subpath" "submodule $subrel"
+    done < <(git -C "$WORK_ROOT" submodule foreach --recursive --quiet 'echo $displaypath' 2>/dev/null || true)
+    ;;
+esac
+
+if [[ "$_fail" -eq 1 ]]; then
+  exit 1
+fi
+
+exit 0

@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# git-remove — safely delete a git clone or linked worktree.
+#
+# Usage: git-remove <path> [<path>...]
+#
+# Each path is checked with git-check-worktree before deletion.
+# The current working directory cannot be a target.
+#
+# Exit 0: all given paths were successfully removed.
+# Exit 1: one or more paths were skipped or errored.
+
+set -euo pipefail
+
+# Locate git-check-worktree: prefer sibling in same directory as this script,
+# then fall back to PATH.
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [[ -x "$SCRIPT_DIR/git-check-worktree" ]]; then
+  CHECK_CMD="$SCRIPT_DIR/git-check-worktree"
+elif command -v git-check-worktree >/dev/null 2>&1; then
+  CHECK_CMD="git-check-worktree"
+else
+  echo "Error: git-check-worktree not found (expected alongside this script or on PATH)" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Repo type detection (duplicated minimally to decide deletion method)
+# ---------------------------------------------------------------------------
+
+detect_type() {
+  local path="$1"
+  local dot_git="$path/.git"
+  if [[ -f "$dot_git" ]]; then echo "linked_worktree"; return; fi
+  if [[ -d "$dot_git" ]]; then echo "full_clone"; return; fi
+  if [[ -f "$path/HEAD" && -d "$path/objects" ]]; then echo "bare_clone"; return; fi
+  echo "not_a_repo"
+}
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+
+usage() {
+  echo "Usage: git-remove <path> [<path>...]" >&2
+  echo "  Safely removes git clones or linked worktrees after verifying no work" >&2
+  echo "  would be lost. The current working directory cannot be a target." >&2
+}
+
+if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then
+  usage
+  exit 1
+fi
+
+CWD=$(pwd)
+overall_exit=0
+
+for arg in "$@"; do
+  TARGET=$(realpath "$arg" 2>/dev/null) || {
+    echo "Error: cannot resolve path: $arg" >&2
+    overall_exit=1
+    continue
+  }
+
+  # CWD guard
+  if [[ "$TARGET" == "$CWD" ]]; then
+    echo "Error: $TARGET: cannot remove the current working directory" >&2
+    overall_exit=1
+    continue
+  fi
+
+  TYPE=$(detect_type "$TARGET")
+
+  if [[ "$TYPE" == "not_a_repo" ]]; then
+    echo "Error: $TARGET: not a git repository" >&2
+    overall_exit=1
+    continue
+  fi
+
+  # Run safety checks
+  if ! "$CHECK_CMD" "$TARGET"; then
+    echo "Skipped: $TARGET" >&2
+    overall_exit=1
+    continue
+  fi
+
+  # Delete
+  case "$TYPE" in
+    linked_worktree)
+      # Find the main repo and remove via git worktree remove
+      git_common=$(git -C "$TARGET" rev-parse --git-common-dir 2>/dev/null) || {
+        echo "Error: $TARGET: cannot find main repo" >&2
+        overall_exit=1
+        continue
+      }
+      # git-common-dir may be relative; resolve from the .git file location
+      if [[ ! "$git_common" = /* ]]; then
+        git_dir=$(git -C "$TARGET" rev-parse --git-dir)
+        if [[ ! "$git_dir" = /* ]]; then
+          git_dir="$TARGET/$git_dir"
+        fi
+        git_common="$git_dir/$git_common"
+      fi
+      main_repo=$(dirname "$git_common")
+      git -C "$main_repo" worktree remove "$TARGET"
+      echo "Removed: $TARGET"
+      ;;
+    full_clone|bare_clone)
+      rm -rf "$TARGET"
+      echo "Removed: $TARGET"
+      ;;
+  esac
+done
+
+exit "$overall_exit"
